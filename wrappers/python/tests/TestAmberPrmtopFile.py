@@ -6,6 +6,7 @@ from openmm.app import *
 from openmm import *
 from openmm.unit import *
 import openmm.app.element as elem
+from openmm.app.internal.amber_file_parser import PrmtopLoader
 
 inpcrd1 = AmberInpcrdFile('systems/alanine-dipeptide-explicit.inpcrd')
 inpcrd3 = AmberInpcrdFile('systems/ff14ipq.rst7')
@@ -536,6 +537,315 @@ class TestAmberPrmtopFile(unittest.TestCase):
                 self.assertNotAlmostEqual(energies[True][i], energies[False][i], delta=delta)
             else:
                 self.assertAlmostEqual(energies[True][i], energies[False][i], delta=delta)
+
+    def _writePrmtopWithPeriodicity(self, src, dest, periodicities):
+        """Copy a prmtop, replacing the DIHEDRAL_PERIODICITY values."""
+        with open(src) as infile:
+            lines = infile.readlines()
+        start = None
+        for i, line in enumerate(lines):
+            if line.startswith('%FLAG DIHEDRAL_PERIODICITY'):
+                start = i
+                break
+        self.assertIsNotNone(start)
+        dataStart = start + 2
+        dataEnd = dataStart
+        while dataEnd < len(lines) and not lines[dataEnd].startswith('%FLAG'):
+            dataEnd += 1
+        formatted = []
+        for i in range(0, len(periodicities), 5):
+            formatted.append(''.join('%16.8E' % p for p in periodicities[i:i+5]) + '\n')
+        with open(dest, 'w') as outfile:
+            outfile.writelines(lines[:dataStart])
+            outfile.writelines(formatted)
+            outfile.writelines(lines[dataEnd:])
+
+    def _periodicTorsionForce(self, system):
+        for force in system.getForces():
+            if isinstance(force, PeriodicTorsionForce):
+                return force
+        self.fail('System has no PeriodicTorsionForce')
+
+    def _systemTorsionEnergy(self, system, positions):
+        torsionGroup = None
+        for i, force in enumerate(system.getForces()):
+            force.setForceGroup(i)
+            if isinstance(force, PeriodicTorsionForce):
+                torsionGroup = i
+        self.assertIsNotNone(torsionGroup)
+        context = Context(system, VerletIntegrator(0.001), Platform.getPlatformByName('Reference'))
+        context.setPositions(positions)
+        return context.getState(getEnergy=True, groups={torsionGroup}).getPotentialEnergy().value_in_unit(kilocalories_per_mole)
+
+    def _termsTorsionEnergy(self, nAtoms, terms, positions):
+        system = System()
+        for i in range(nAtoms):
+            system.addParticle(1.0)
+        force = PeriodicTorsionForce()
+        for term in terms:
+            force.addTorsion(term[0], term[1], term[2], term[3], term[6], term[5], term[4])
+        system.addForce(force)
+        context = Context(system, VerletIntegrator(0.001), Platform.getPlatformByName('Reference'))
+        context.setPositions(positions)
+        return context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(kilocalories_per_mole)
+
+    def testNegativeDihedralPeriodicityExpansion(self):
+        """Negative DIHEDRAL_PERIODICITY expands multi-term torsions the way Amber does."""
+        src = 'systems/alanine-dipeptide-implicit.prmtop'
+        original = PrmtopLoader(src)
+        originalPeriodicity = [float(p) for p in original._raw_data['DIHEDRAL_PERIODICITY']]
+        originalForce = [float(k) for k in original._raw_data['DIHEDRAL_FORCE_CONSTANT']]
+        originalPhase = [float(p) for p in original._raw_data['DIHEDRAL_PHASE']]
+        original14 = original.get14Interactions()
+
+        # Type 1 (periodicity 1) continues into type 2, matching a two-term chain.
+        chained = list(originalPeriodicity)
+        chained[0] = -abs(chained[0])
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            self._writePrmtopWithPeriodicity(src, path, chained)
+            loader = PrmtopLoader(path)
+            expanded = loader.getDihedrals()
+            expected = []
+            pointers = original._raw_data['DIHEDRALS_INC_HYDROGEN'] + original._raw_data['DIHEDRALS_WITHOUT_HYDROGEN']
+            kcal_to_kj = kilocalorie_per_mole.conversion_factor_to(kilojoule_per_mole)
+            for ii in range(0, len(pointers), 5):
+                atoms = (int(pointers[ii])//3, int(pointers[ii+1])//3,
+                         abs(int(pointers[ii+2]))//3, abs(int(pointers[ii+3]))//3)
+                iType = int(pointers[ii+4]) - 1
+                expected.append(atoms + (originalForce[iType]*kcal_to_kj, originalPhase[iType],
+                                         int(abs(originalPeriodicity[iType]) + 0.5)))
+                if iType == 0:
+                    expected.append(atoms + (originalForce[1]*kcal_to_kj, originalPhase[1],
+                                             int(abs(originalPeriodicity[1]) + 0.5)))
+            self.assertEqual(len(expanded), len(expected))
+            for found, want in zip(expanded, expected):
+                self.assertEqual(found[:4], want[:4])
+                self.assertAlmostEqual(found[4], want[4])
+                self.assertAlmostEqual(found[5], want[5])
+                self.assertEqual(found[6], want[6])
+            self.assertEqual(len(loader.get14Interactions()), len(original14))
+
+            prmtop = AmberPrmtopFile(path)
+            system = prmtop.createSystem()
+            force = self._periodicTorsionForce(system)
+            self.assertEqual(force.getNumTorsions(), len(expected))
+            for i, want in enumerate(expected):
+                p1, p2, p3, p4, periodicity, phase, k = force.getTorsionParameters(i)
+                self.assertEqual((p1, p2, p3, p4), want[:4])
+                self.assertEqual(periodicity, want[6])
+                self.assertAlmostEqual(phase.value_in_unit(radians), want[5])
+                self.assertAlmostEqual(k.value_in_unit(kilojoules_per_mole), want[4])
+
+            pdb = PDBFile('systems/alanine-dipeptide-implicit.pdb')
+            energy = self._systemTorsionEnergy(system, pdb.positions)
+            expectedEnergy = self._termsTorsionEnergy(prmtop.topology.getNumAtoms(), expected, pdb.positions)
+            self.assertAlmostEqual(energy, expectedEnergy, places=8)
+        finally:
+            os.remove(path)
+
+    def testNegativeDihedralPeriodicityThreeTermChain(self):
+        """A chain of negative periodicities continues until the first positive type."""
+        src = 'systems/alanine-dipeptide-implicit.prmtop'
+        original = PrmtopLoader(src)
+        periodicity = [float(p) for p in original._raw_data['DIHEDRAL_PERIODICITY']]
+        forceConstant = [float(k) for k in original._raw_data['DIHEDRAL_FORCE_CONSTANT']]
+        phase = [float(p) for p in original._raw_data['DIHEDRAL_PHASE']]
+        # Types 1 and 2 stay negative; type 3 is the first positive terminator.
+        # Use |n| = 4 on type 1 so a truncating round (int(0.5+p) -> 3) would fail.
+        chained = list(periodicity)
+        chained[0] = -4.0
+        chained[1] = -abs(chained[1])
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            self._writePrmtopWithPeriodicity(src, path, chained)
+            loader = PrmtopLoader(path)
+            expanded = loader.getDihedrals()
+            pointers = original._raw_data['DIHEDRALS_INC_HYDROGEN'] + original._raw_data['DIHEDRALS_WITHOUT_HYDROGEN']
+            kcal_to_kj = kilocalorie_per_mole.conversion_factor_to(kilojoule_per_mole)
+            expected = []
+            for ii in range(0, len(pointers), 5):
+                atoms = (int(pointers[ii])//3, int(pointers[ii+1])//3,
+                         abs(int(pointers[ii+2]))//3, abs(int(pointers[ii+3]))//3)
+                iType = int(pointers[ii+4]) - 1
+                termTypes = [iType]
+                if iType == 0:
+                    termTypes = [0, 1, 2]
+                elif iType == 1:
+                    termTypes = [1, 2]
+                for termType in termTypes:
+                    n = 4 if termType == 0 else int(abs(periodicity[termType]) + 0.5)
+                    expected.append(atoms + (forceConstant[termType]*kcal_to_kj, phase[termType], n))
+            self.assertEqual(len(expanded), len(expected))
+            for found, want in zip(expanded, expected):
+                self.assertEqual(found[:4], want[:4])
+                self.assertAlmostEqual(found[4], want[4])
+                self.assertAlmostEqual(found[5], want[5])
+                self.assertEqual(found[6], want[6])
+            # Type 1 must keep |n| = 4; int(0.5 + (-4)) would have produced 3.
+            self.assertEqual(expanded[0][6], 4)
+
+            prmtop = AmberPrmtopFile(path)
+            system = prmtop.createSystem()
+            force = self._periodicTorsionForce(system)
+            self.assertEqual(force.getNumTorsions(), len(expected))
+            pdb = PDBFile('systems/alanine-dipeptide-implicit.pdb')
+            energy = self._systemTorsionEnergy(system, pdb.positions)
+            expectedEnergy = self._termsTorsionEnergy(prmtop.topology.getNumAtoms(), expected, pdb.positions)
+            self.assertAlmostEqual(energy, expectedEnergy, places=8)
+        finally:
+            os.remove(path)
+
+    def testMalformedNegativeDihedralPeriodicity(self):
+        """Unterminated or out-of-range negative DIHEDRAL_PERIODICITY chains raise."""
+        src = 'systems/alanine-dipeptide-implicit.prmtop'
+        original = PrmtopLoader(src)
+        periodicity = [float(p) for p in original._raw_data['DIHEDRAL_PERIODICITY']]
+
+        unterminated = list(periodicity)
+        unterminated[-1] = -abs(unterminated[-1])
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            self._writePrmtopWithPeriodicity(src, path, unterminated)
+            loader = PrmtopLoader(path)
+            with self.assertRaisesRegex(Exception, 'DIHEDRAL_PERIODICITY'):
+                loader.getDihedrals()
+            # A failed parse must not cache a partial dihedral list.
+            self.assertFalse(hasattr(loader, '_dihedralList'))
+            with self.assertRaisesRegex(Exception, 'DIHEDRAL_PERIODICITY'):
+                loader.getDihedrals()
+            with self.assertRaisesRegex(Exception, 'DIHEDRAL_PERIODICITY'):
+                AmberPrmtopFile(path).createSystem()
+        finally:
+            os.remove(path)
+
+        # Point one dihedral at a type past the end of DIHEDRAL_PERIODICITY.
+        with open(src) as infile:
+            text = infile.read()
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            # The first hydrogen dihedral uses type 1; replace that ICP with 99.
+            old = '      15      12      18      21       1'
+            new = '      15      12      18      21      99'
+            self.assertIn(old, text)
+            with open(path, 'w') as outfile:
+                outfile.write(text.replace(old, new, 1))
+            with self.assertRaisesRegex(Exception, 'DIHEDRAL_PERIODICITY'):
+                AmberPrmtopFile(path).createSystem()
+        finally:
+            os.remove(path)
+
+        # Half-up rounding of |p|; 0.4 rounds to 0 and must be rejected.
+        roundedToZero = list(periodicity)
+        roundedToZero[0] = 0.4
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            self._writePrmtopWithPeriodicity(src, path, roundedToZero)
+            with self.assertRaisesRegex(Exception, 'periodicity less than 1'):
+                PrmtopLoader(path).getDihedrals()
+        finally:
+            os.remove(path)
+
+    def _formatPrmtopReals(self, values):
+        lines = []
+        for i in range(0, len(values), 5):
+            lines.append(''.join('%16.8E' % v for v in values[i:i+5]) + '\n')
+        return lines
+
+    def _writePrmtopWithScaleFactors(self, src, dest, periodicities, scee, scnb):
+        """Copy a prmtop, replacing periodicity and 1-4 scale factors."""
+        self._writePrmtopWithPeriodicity(src, dest, periodicities)
+        with open(dest) as infile:
+            lines = infile.readlines()
+        filtered = []
+        skip = False
+        for line in lines:
+            if line.startswith('%FLAG SCEE_SCALE_FACTOR') or line.startswith('%FLAG SCNB_SCALE_FACTOR'):
+                skip = True
+                continue
+            if skip:
+                if line.startswith('%FLAG'):
+                    skip = False
+                else:
+                    continue
+            filtered.append(line)
+        insertAt = len(filtered)
+        for i, line in enumerate(filtered):
+            if line.startswith('%FLAG DIHEDRAL_PHASE'):
+                insertAt = i + 2
+                while insertAt < len(filtered) and not filtered[insertAt].startswith('%FLAG'):
+                    insertAt += 1
+                break
+        block = (['%FLAG SCEE_SCALE_FACTOR\n', '%FORMAT(5E16.8)\n']
+                 + self._formatPrmtopReals(scee)
+                 + ['%FLAG SCNB_SCALE_FACTOR\n', '%FORMAT(5E16.8)\n']
+                 + self._formatPrmtopReals(scnb))
+        with open(dest, 'w') as outfile:
+            outfile.writelines(filtered[:insertAt])
+            outfile.writelines(block)
+            outfile.writelines(filtered[insertAt:])
+
+    def _nonbondedException(self, system, iAtom, lAtom):
+        pair = (min(iAtom, lAtom), max(iAtom, lAtom))
+        for force in system.getForces():
+            if isinstance(force, NonbondedForce):
+                for i in range(force.getNumExceptions()):
+                    p1, p2, chargeProd, sigma, epsilon = force.getExceptionParameters(i)
+                    if (min(p1, p2), max(p1, p2)) == pair:
+                        return chargeProd, epsilon
+        self.fail('No 1-4 exception for atoms %d-%d' % (iAtom, lAtom))
+
+    def testNegativeDihedralPeriodicityUsesTerminal14Scales(self):
+        """1-4 SCEE/SCNB come from the positive terminal type of a multi-term chain."""
+        src = 'systems/alanine-dipeptide-implicit.prmtop'
+        original = PrmtopLoader(src)
+        periodicity = [float(p) for p in original._raw_data['DIHEDRAL_PERIODICITY']]
+        chained = list(periodicity)
+        chained[0] = -abs(chained[0])
+        # Distinct factors on the start type versus the positive terminal type.
+        scee = [1.2] * len(periodicity)
+        scnb = [2.0] * len(periodicity)
+        scee[0], scnb[0] = 4.0, 8.0
+        scee[1], scnb[1] = 1.5, 3.0
+        # First hydrogen dihedral is type 1 with a real 1-4 pair: atoms 5 and 7.
+        iAtom, lAtom = 5, 7
+        original14 = [entry for entry in original.get14Interactions()
+                      if (min(entry[0], entry[1]), max(entry[0], entry[1])) == (iAtom, lAtom)]
+        self.assertEqual(len(original14), 1)
+        unscaledCharge = original14[0][2]
+        unscaledEpsilon = original14[0][4]
+        fd, path = tempfile.mkstemp(suffix='.prmtop')
+        os.close(fd)
+        try:
+            self._writePrmtopWithScaleFactors(src, path, chained, scee, scnb)
+            loader = PrmtopLoader(path)
+            interactions = [entry for entry in loader.get14Interactions()
+                            if (min(entry[0], entry[1]), max(entry[0], entry[1])) == (iAtom, lAtom)]
+            self.assertEqual(len(interactions), 1)
+            self.assertAlmostEqual(interactions[0][5], scee[1])
+            self.assertAlmostEqual(interactions[0][6], scnb[1])
+            self.assertNotAlmostEqual(interactions[0][5], scee[0])
+            self.assertNotAlmostEqual(interactions[0][6], scnb[0])
+
+            system = AmberPrmtopFile(path).createSystem()
+            chargeProd, epsilon = self._nonbondedException(system, iAtom, lAtom)
+            chargeProd = chargeProd.value_in_unit(elementary_charge**2)
+            epsilon = epsilon.value_in_unit(kilojoules_per_mole)
+            expectedCharge = unscaledCharge / scee[1]
+            expectedEpsilon = unscaledEpsilon / scnb[1]
+            startCharge = unscaledCharge / scee[0]
+            startEpsilon = unscaledEpsilon / scnb[0]
+            self.assertAlmostEqual(chargeProd, expectedCharge)
+            self.assertAlmostEqual(epsilon, expectedEpsilon)
+            self.assertGreater(abs(chargeProd - startCharge), 1e-6)
+            self.assertGreater(abs(epsilon - startEpsilon), 1e-6)
+        finally:
+            os.remove(path)
 
 if __name__ == '__main__':
     unittest.main()

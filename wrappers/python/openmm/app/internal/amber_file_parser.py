@@ -448,8 +448,34 @@ class PrmtopLoader(object):
                                     float(equilValue[iType])*lengthConversionFactor))
         return self._ureyBradleyList
 
+    def _terminalDihedralType(self, startType, periodicity):
+        """Return the 0-based type that ends a multi-term dihedral chain.
+
+        A negative DIHEDRAL_PERIODICITY means the same atoms also take the next
+        type, and so on, until a type with a positive periodicity.  Type indexes
+        strictly increase and are bounded by the number of types, so the chain
+        cannot cycle.
+        """
+        numTypes = len(periodicity)
+        iType = startType
+        while True:
+            if iType < 0 or iType >= numTypes:
+                raise Exception("Malformed prmtop: DIHEDRAL_PERIODICITY type index %d is "
+                                "out of range (valid types 1-%d) while expanding the "
+                                "dihedral starting at type %d" % (iType+1, numTypes, startType+1))
+            if float(periodicity[iType]) >= 0.0:
+                return iType
+            iType += 1
+
     def getDihedrals(self):
-        """Return list of atom quads, K, phase and periodicity for each dihedral angle"""
+        """Return list of atom quads, K, phase and periodicity for each dihedral angle.
+
+        A negative DIHEDRAL_PERIODICITY marks a multi-term torsion.  The same four
+        atoms also take the following type, and the next, until a type with a
+        positive periodicity, matching Amber.  Each term uses the absolute value
+        of its periodicity, rounded half-up with int(abs(p) + 0.5).  A value that
+        rounds to a periodicity less than 1 is rejected.
+        """
         try:
             return self._dihedralList
         except AttributeError:
@@ -459,8 +485,12 @@ class PrmtopLoader(object):
         periodicity=self._raw_data["DIHEDRAL_PERIODICITY"]
         dihedralPointers = self._raw_data["DIHEDRALS_INC_HYDROGEN"] \
                           +self._raw_data["DIHEDRALS_WITHOUT_HYDROGEN"]
-        self._dihedralList=[]
+        dihedralList=[]
         forceConstConversionFactor = (units.kilocalorie_per_mole).conversion_factor_to(units.kilojoule_per_mole)
+        numTypes = len(periodicity)
+        if len(forceConstant) != numTypes or len(phase) != numTypes:
+            raise Exception("Malformed prmtop: DIHEDRAL_FORCE_CONSTANT, DIHEDRAL_PHASE, "
+                            "and DIHEDRAL_PERIODICITY must have the same length")
         for ii in range(0,len(dihedralPointers),5):
              if int(dihedralPointers[ii])<0 or int(dihedralPointers[ii+1])<0:
                  raise Exception("Found negative dihedral atom pointers %s"
@@ -468,14 +498,33 @@ class PrmtopLoader(object):
                                     dihedralPointers[ii+1],
                                     dihedralPointers[ii+2],
                                     dihedralPointers[ii+3]),))
-             iType=int(dihedralPointers[ii+4])-1
-             self._dihedralList.append((int(dihedralPointers[ii])//3,
-                                int(dihedralPointers[ii+1])//3,
-                                abs(int(dihedralPointers[ii+2]))//3,
-                                abs(int(dihedralPointers[ii+3]))//3,
-                                float(forceConstant[iType])*forceConstConversionFactor,
-                                float(phase[iType]),
-                                int(0.5+float(periodicity[iType]))))
+             iAtom = int(dihedralPointers[ii])//3
+             jAtom = int(dihedralPointers[ii+1])//3
+             kAtom = abs(int(dihedralPointers[ii+2]))//3
+             lAtom = abs(int(dihedralPointers[ii+3]))//3
+             startType = int(dihedralPointers[ii+4])-1
+             iType = startType
+             while True:
+                 if iType < 0 or iType >= numTypes:
+                     raise Exception("Malformed prmtop: DIHEDRAL_PERIODICITY type index %d is "
+                                     "out of range (valid types 1-%d) while expanding the "
+                                     "dihedral starting at type %d" % (iType+1, numTypes, startType+1))
+                 pn = float(periodicity[iType])
+                 # Half-up rounding, matching the historical int(0.5 + p) for
+                 # positive periodicities.  Values that round below 1 cannot be
+                 # used as a PeriodicTorsionForce periodicity.
+                 n = int(abs(pn) + 0.5)
+                 if n < 1:
+                     raise Exception("Malformed prmtop: DIHEDRAL_PERIODICITY for type %d is %s, "
+                                     "which rounds to a periodicity less than 1" % (iType+1, periodicity[iType]))
+                 dihedralList.append((iAtom, jAtom, kAtom, lAtom,
+                                    float(forceConstant[iType])*forceConstConversionFactor,
+                                    float(phase[iType]),
+                                    n))
+                 if pn >= 0.0:
+                     break
+                 iType += 1
+        self._dihedralList = dihedralList
         return self._dihedralList
 
     def getImpropers(self):
@@ -596,6 +645,9 @@ class PrmtopLoader(object):
                 iAtom = int(dihedralPointers[ii])//3
                 lAtom = int(dihedralPointers[ii+3])//3
                 iidx = int(dihedralPointers[ii+4]) - 1
+                # pmemd builds 1-4 pairs only from the positive terminal type of
+                # a multi-term chain, so SCEE/SCNB come from that type.
+                iidx = self._terminalDihedralType(iidx, self._raw_data["DIHEDRAL_PERIODICITY"])
                 chargeProd = charges[iAtom]*charges[lAtom]
                 typ1 = atomTypeIndexes[iAtom] - 1
                 typ2 = atomTypeIndexes[lAtom] - 1
